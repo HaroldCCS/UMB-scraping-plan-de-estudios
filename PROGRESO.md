@@ -133,3 +133,17 @@ Pedido de Harold:
 - Dependencia única: `puppeteer ^22.13.0`.
 - `.gitignore`: ignora `/node_modules` y `/files`.
 - El sitio usa **frames clásicos** y funciones JS globales del lado del cliente — no es una SPA moderna.
+
+## 2026-11-22 — Reescritura para inscripción 2027-1 por DÍA y HORA (rama `inscripcion-2027-1`)
+Nuevo objetivo de Harold (ver `CLAUDE.md`): **Optimización Lineal miércoles 18:00 + DSS miércoles 16:00** (ir solo los miércoles).
+- `modules/scheduleLogic.js` (nuevo, lógica pura): parsers de día/hora, parser de la grilla "Horario de clases",
+  `rankGroup` (tiers por materia, con `explore` para horarios desconocidos) y `chooseGroup`
+  (cupo > 0, solo grupos estrictamente mejores al editar y anti-cruce con la otra materia).
+- `modules/5_enrollSubjects.module.js`: se reemplazaron `ONLY_C`/`alertOnCOpen` por `tiers` por materia.
+  Cada ciclo: aprende horarios de la grilla → por materia inscribe si falta o migra con el lápiz a un grupo mejor.
+  DSS se detecta por nombre (el código está por confirmar). Lo aprendido va a `files/horarios_aprendidos.json`.
+  Lectura best effort del panel Aula/Día/Hora del modal (`PROBE_MODAL_SCHEDULE`).
+  El bucle termina solo con el Plan A logrado; el dashboard muestra ✓ cuando la materia está en su tier 0.
+- `test/scheduleLogic.test.js` + `npm test`: 16 pruebas, incluida la grilla real de AulaNet de julio 2026.
+- **Sin probar contra AulaNet real** (la inscripción 2027-1 aún no abre). Primer uso: vigilar el log y,
+  si el modal se comporta raro al leer horarios, poner `PROBE_MODAL_SCHEDULE = false`.
