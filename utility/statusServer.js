@@ -81,6 +81,8 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
   .spin{ display:inline-block; animation:sp 1.1s linear infinite; }
   @keyframes sp{ to{ transform:rotate(360deg);} }
   #stale{ color:var(--amber); }
+  .card.pulse{ animation:pl 1s ease-in-out infinite; border-color:var(--red); }
+  @keyframes pl{ 0%,100%{ box-shadow:0 0 0 0 rgba(239,68,68,.0);} 50%{ box-shadow:0 0 0 3px rgba(239,68,68,.35);} }
 </style></head>
 <body><div id="wrap">
   <div id="head">
@@ -97,10 +99,13 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     done:      {c:'✓', cls:'g'},
     notC:      {c:'◐', cls:'a'},   // inscrita pero NO nocturna
     missing:   {c:'✕', cls:'r'},   // sin inscribir
+    alertOpen: {c:'🔔', cls:'r'},  // alertOnly + cupo C disponible → migrar manual
+    watching:  {c:'👀', cls:'a'},  // alertOnly, vigilando C (sin cupo aún)
   };
   function subjSym(s){
     if(!s.enrolled) return SYM.missing;
     if(s.nocturna)  return SYM.done;
+    if(s.alertOnly) return s.cAvailable ? SYM.alertOpen : SYM.watching;
     return SYM.notC;
   }
   function stateGlyph(st, done, allNight){
@@ -126,13 +131,17 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     document.getElementById('beat').classList.toggle('off', !beatOn);
 
     // tarjetas por materia
+    let anyAlert = false;
     const cards = subjects.map(function(su){
       const sy = subjSym(su);
       const grp = su.group ? ('<b>'+su.group+'</b>') : '—';
       const short = (su.code||'');
-      return '<div class="card"><div class="sym '+sy.cls+'">'+sy.c+'</div>'
+      let note = 'grupo ' + grp;
+      if(su.alertOnly && su.cAvailable){ anyAlert = true; note = 'grupo '+grp+' → <b class="r">'+(su.cGroup||'C')+' libre</b> · migra manual'; }
+      else if(su.alertOnly && !su.nocturna){ note = 'grupo '+grp+' · vigilando C'; }
+      return '<div class="card'+(su.alertOnly&&su.cAvailable?' pulse':'')+'"><div class="sym '+sy.cls+'">'+sy.c+'</div>'
         + '<div class="meta"><div class="code">'+short+'</div>'
-        + '<div class="grp">grupo '+grp+'</div></div></div>';
+        + '<div class="grp">'+note+'</div></div></div>';
     }).join('');
     document.getElementById('cards').innerHTML = cards || '<div class="card"><div class="grp">sin materias aún…</div></div>';
 

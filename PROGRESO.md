@@ -113,6 +113,21 @@ Dos funciones nuevas pedidas por Harold:
   inscrita pero NO en C, `✕` rojo = sin inscribir. Cabecera: `●` corriendo / `↻` reiniciando /
   `⚠` sesión caída / `✓` completado, con heartbeat y nº de ciclo.
 
+## 2026-07-14 (4) — Solo grupos C# + alerta de cupo C (sin auto-migrar)
+Pedido de Harold:
+1. **Fase 1 solo inscribe en C#** (ignora A#). Nueva constante `ENROLL_PREFERENCE = "ONLY_C"`
+   en el módulo 5; `enrollMissingSubjects` la usa. Si no hay cupo en C, no inscribe y sigue reintentando.
+2. **Alerta cuando se abre cupo C para materias marcadas** (no migra automático, por posible cruce
+   de horario). Flag por materia `alertOnCOpen: true` en `TARGET_SUBJECTS` (puesto en `090503-151`
+   INFRAESTRUCTURA TECNOLÓGICA II, que está en A1). En Fase 2, para esas materias:
+   abre el modal por el lápiz, `inspectModalForC()` lee los grupos y **cancela sin tocar nada**;
+   si hay `C#` con cupo > 0 → suena la alerta 5 veces y lo marca en estado/dashboard. Nunca migra sola.
+   El bucle sigue corriendo indefinidamente vigilando C mientras esa materia siga en A (Ctrl+C para parar,
+   o migras tú a mano y entonces el bot da por completado el objetivo).
+- Estado/dashboard nuevos campos por materia: `alertOnly`, `cAvailable`, `cGroup`.
+  Símbolos dashboard: `🔔` (rojo, tarjeta pulsante) = cupo C disponible, migra manual;
+  `👀` (ámbar) = vigilando C sin cupo aún.
+
 ## Notas técnicas
 - Git: 2 commits. Último: `28574a1 test show horarios`.
 - Dependencia única: `puppeteer ^22.13.0`.

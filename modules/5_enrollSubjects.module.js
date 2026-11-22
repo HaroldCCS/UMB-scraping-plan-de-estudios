@@ -12,11 +12,18 @@ const saveFile = require("../utility/saveFile");
  */
 
 // ── Configuración ────────────────────────────────────────────────────────────
+// Flags por materia:
+//   alertOnCOpen: true  → si ya está inscrita en A# y se abre cupo en C#, NO migra
+//                         automáticamente (para no cruzar horarios); solo SUENA UNA ALERTA
+//                         para que decidas manualmente.
 const TARGET_SUBJECTS = [
-  { code: "500PM62-062", name: "METODOS NUMERICOS" },
-  { code: "500603-051", name: "MATEMATICAS ESPECIALES" },
-  { code: "090503-151", name: "INFRAESTRUCTURA TECNOLOGICA II" },
+  { code: "090503-151", name: "INFRAESTRUCTURA TECNOLOGICA II", alertOnCOpen: true },
+  { code: "0VOL62-062", name: "0VOL62-062" }
 ];
+
+// Preferencia de grupo al INSCRIBIR (Fase 1): "ONLY_C" = solo grupos nocturnos C#,
+// ignorando por completo los cupos de A#. (Antes era C_THEN_A.)
+const ENROLL_PREFERENCE = "ONLY_C";
 
 const RETRY_INTERVAL_MS = 45_000; // espera entre ciclos cuando faltan cupos
 const MODAL_TIMEOUT_MS = 15_000;  // espera máxima a que abra el modal de grupos
@@ -368,10 +375,10 @@ async function enrollMissingSubjects(page) {
     }
 
     await clickPendingSubject(frame, subject.code);
-    const result = await resolveGroupModal(page, "C_THEN_A", subject.name);
+    const result = await resolveGroupModal(page, ENROLL_PREFERENCE, subject.name);
     console.log(result.enrolled
       ? `  ✅ Inscrita en grupo ${result.group}`
-      : `  ✖ No inscrita: ${result.reason}`);
+      : `  ✖ No inscrita (solo se aceptan C#): ${result.reason}`);
   }
 
   const after = await getEnrolledSubjects(getMainFrame(page));
@@ -441,22 +448,70 @@ async function clickEditEnrolledSubject(frame, code) {
 }
 
 /**
- * Fase 2: verifica que las materias objetivo estén en grupo C (nocturno);
- * si no, intenta migrarlas (solo acepta si hay cupo en C).
+ * Abre ya el modal (por el lápiz): lee los grupos, comprueba si hay C# con cupo
+ * y CANCELA sin tocar nada (no migra). Sirve para las materias "solo alertar".
+ * @returns {{ ok:boolean, cOpen:boolean, cGroup:string|null, cupo:number }}
+ */
+async function inspectModalForC(page, subjectLabel) {
+  const modalFrame = await waitForGroupModal(page);
+  if (!modalFrame) {
+    await dumpDebugHtml(getMainFrame(page), `debug_sin_modal_alerta_${Date.now()}.html`);
+    return { ok: false, cOpen: false, cGroup: null, cupo: 0 };
+  }
+  await sleep(1_000);
+  const groups = await readModalGroups(modalFrame);
+  console.log(`  Grupos de ${subjectLabel}:`, groups.map((g) => `${g.group}(cupo ${g.cupo})`).join(", ") || "ninguno legible");
+  const cOpen = groups.find((g) => g.group.startsWith("C") && g.cupo > 0) || null;
+
+  // Cerrar SIN cambios (nunca migrar en modo alerta).
+  try { await clickModalButton(modalFrame, "Cancelar"); } catch { /* si no hay botón, seguimos */ }
+  await sleep(STEP_PAUSE_MS);
+
+  return {
+    ok: true,
+    cOpen: !!cOpen,
+    cGroup: cOpen ? cOpen.group : null,
+    cupo: cOpen ? cOpen.cupo : 0,
+  };
+}
+
+/**
+ * Fase 2: para cada materia objetivo YA inscrita que no esté en grupo C:
+ *   - Si tiene `alertOnCOpen`: NO migra; solo revisa si hay cupo en C# y, si lo hay,
+ *     SUENA una alerta para que decidas manualmente (posible cruce de horario).
+ *   - Si no: intenta migrarla a C (solo acepta si hay cupo en C).
+ * Devuelve el resumen por materia con { group, nocturna, alertOnly, cAvailable, cGroup }.
  */
 async function ensureNightGroups(page) {
   const frame = getMainFrame(page);
   const enrolled = await getEnrolledSubjects(frame);
+  const alerts = new Map(); // code → { cGroup, cupo }
 
   for (const subject of TARGET_SUBJECTS) {
     const row = enrolled.find((e) => e.code === subject.code);
-    if (!row) continue; // no debería pasar en esta fase
+    if (!row) continue; // no está inscrita: la maneja la Fase 1
 
     if ((row.group || "").toUpperCase().startsWith("C")) {
       console.log(`✓ ${subject.name} ya está en grupo nocturno (${row.group}).`);
       continue;
     }
 
+    // Materia "solo alertar": no migrar, solo avisar si se abre C.
+    if (subject.alertOnCOpen) {
+      console.log(`\n🔎 ${subject.name} en grupo ${row.group}. Revisando cupo en C para AVISAR (no migra automáticamente)...`);
+      await clickEditEnrolledSubject(frame, subject.code);
+      const check = await inspectModalForC(page, subject.name);
+      if (check.cOpen) {
+        console.log(`  🔔🔔🔔 ¡CUPO ABIERTO EN ${check.cGroup} (cupo ${check.cupo}) para ${subject.name}! Migra MANUALMENTE (puede cruzarse con otra materia).`);
+        alerts.set(subject.code, { cGroup: check.cGroup, cupo: check.cupo });
+        await playAlertSound(5);
+      } else {
+        console.log(`  Aún sin cupo en C para ${subject.name}. Sigue en ${row.group}.`);
+      }
+      continue;
+    }
+
+    // Comportamiento normal: migrar a C automáticamente.
     console.log(`\n→ ${subject.name} está en grupo ${row.group} (NO nocturno). Intentando migrar a C...`);
     await clickEditEnrolledSubject(frame, subject.code);
     const result = await resolveGroupModal(page, "ONLY_C", subject.name);
@@ -469,11 +524,15 @@ async function ensureNightGroups(page) {
   const finalState = await getEnrolledSubjects(getMainFrame(page));
   return TARGET_SUBJECTS.map((subject) => {
     const row = finalState.find((e) => e.code === subject.code);
+    const alert = alerts.get(subject.code);
     return {
       code: subject.code,
       name: subject.name,
       group: row ? row.group : null,
       nocturna: row ? (row.group || "").toUpperCase().startsWith("C") : false,
+      alertOnly: !!subject.alertOnCOpen,
+      cAvailable: !!alert,
+      cGroup: alert ? alert.cGroup : null,
     };
   });
 }
@@ -524,6 +583,7 @@ async function enrollSubjectsModule(page, options = {}) {
   let consecutiveFailures = 0;
   let lastSubjects = TARGET_SUBJECTS.map((t) => ({
     code: t.code, name: t.name, group: null, enrolled: false, nocturna: false,
+    alertOnly: !!t.alertOnCOpen, cAvailable: false, cGroup: null,
   }));
 
   const emit = (extra) => {
@@ -587,6 +647,9 @@ async function enrollSubjectsModule(page, options = {}) {
           group: s ? s.group : null,
           enrolled: s ? !!s.group : !missing.includes(t.code),
           nocturna: s ? !!s.nocturna : false,
+          alertOnly: !!t.alertOnCOpen,
+          cAvailable: s ? !!s.cAvailable : false,
+          cGroup: s ? s.cGroup : null,
         };
       });
     }
@@ -601,29 +664,42 @@ async function enrollSubjectsModule(page, options = {}) {
     // Estado del ciclo
     console.log("\n── Estado ──");
     for (const s of lastSubjects) {
-      const estado = s.group
-        ? s.nocturna
-          ? `grupo ${s.group} ✅ NOCTURNA`
-          : `grupo ${s.group} ⚠️ inscrita pero NO nocturna`
-        : "✖ sin inscribir";
+      let estado;
+      if (!s.group) {
+        estado = "✖ sin inscribir";
+      } else if (s.nocturna) {
+        estado = `grupo ${s.group} ✅ NOCTURNA`;
+      } else if (s.alertOnly) {
+        estado = s.cAvailable
+          ? `grupo ${s.group} 🔔 ¡CUPO EN ${s.cGroup}! → migra MANUALMENTE`
+          : `grupo ${s.group} 👀 vigilando cupo en C (no migra auto)`;
+      } else {
+        estado = `grupo ${s.group} ⚠️ inscrita pero NO nocturna`;
+      }
       console.log(`  ${s.name} (${s.code}): ${estado}`);
     }
 
     const allEnrolled = missing.length === 0;
-    const allNight = lastSubjects.length > 0 && lastSubjects.every((s) => s.nocturna);
+    // "alertOnly" no se auto-migra: no bloquea el objetivo de las demás, pero el bucle
+    // sigue corriendo para vigilar/alertar mientras esa materia no esté en C.
+    const autoSubjects = lastSubjects.filter((s) => !s.alertOnly);
+    const alertSubjects = lastSubjects.filter((s) => s.alertOnly);
+    const allNight = lastSubjects.every((s) => s.nocturna);
     emit({ allEnrolled, allNight, lastError: cycleError ? cycleError.message : null });
 
     if (allEnrolled && allNight) {
-      console.log("\n✅ Objetivo completo: las 3 materias inscritas y en grupo nocturno (C).");
+      console.log("\n✅ Objetivo completo: todas inscritas y en grupo nocturno (C).");
       emit({ state: "done", done: true, allEnrolled: true, allNight: true });
       break;
     }
 
     const pendientes = [];
-    if (!allEnrolled) pendientes.push(`inscribir: ${missing.join(", ")}`);
-    const noNight = lastSubjects.filter((s) => s.group && !s.nocturna).map((s) => s.code);
+    if (!allEnrolled) pendientes.push(`inscribir en C: ${missing.join(", ")}`);
+    const noNight = autoSubjects.filter((s) => s.group && !s.nocturna).map((s) => s.code);
     if (noNight.length > 0) pendientes.push(`migrar a C: ${noNight.join(", ")}`);
-    console.log(`\nPendiente → ${pendientes.join(" | ")}`);
+    const watching = alertSubjects.filter((s) => s.group && !s.nocturna).map((s) => s.code);
+    if (watching.length > 0) pendientes.push(`vigilando C (alerta manual): ${watching.join(", ")}`);
+    console.log(`\nPendiente → ${pendientes.join(" | ") || "nada"}`);
     console.log(`Reintentando en ${RETRY_INTERVAL_MS / 1000}s (los cupos pueden liberarse)... (Ctrl+C para detener)`);
     await sleep(RETRY_INTERVAL_MS);
     try {
