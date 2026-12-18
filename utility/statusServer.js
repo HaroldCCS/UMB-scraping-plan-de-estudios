@@ -110,6 +110,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
   }
   function stateGlyph(st, done, allNight){
     if(done || (st==='done')) return {c:'✓', cls:'g'};
+    if(st==='waiting')        return {c:'⏳', cls:'a'};
     if(st==='session-lost')   return {c:'⚠', cls:'r'};
     if(st==='restarting' || st==='starting') return {c:'<span class="spin">↻</span>', cls:'b'};
     return {c:'●', cls:'g'}; // running
@@ -124,7 +125,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     const g = stateGlyph(s.state, s.done, s.allNight);
     const stEl = document.getElementById('state');
     stEl.className = g.cls; stEl.innerHTML = g.c;
-    document.getElementById('cyc').textContent = 'ciclo ' + (s.cycle||0);
+    document.getElementById('cyc').textContent = (s.state==='waiting'?'intento ':'ciclo ') + (s.cycle||0);
 
     // heartbeat
     beatOn = !beatOn;
@@ -149,10 +150,11 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     const age = s.updatedAt ? Math.round((Date.now()-s.updatedAt)/1000) : null;
     let foot = '';
     if(s.done) foot = '¡completado! ✓';
+    else if(s.state==='waiting') foot = 'registro cerrado · revisado hace ' + (age==null?'?':age) + 's';
     else if(s.state==='session-lost') foot = 'sesión caída · reiniciando';
     else if(s.state==='restarting'||s.state==='starting') foot = 'iniciando navegador…';
     else foot = 'actualizado hace ' + (age==null?'?':age) + 's';
-    if(s.lastError) foot += ' · ⚠';
+    if(s.lastError && s.state!=='waiting') foot += ' · ⚠';
     const stale = age!=null && age>120;
     document.getElementById('foot').innerHTML = stale ? '<span id="stale">'+foot+' (¿bot detenido?)</span>' : foot;
   }

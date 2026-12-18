@@ -147,3 +147,14 @@ Nuevo objetivo de Harold (ver `CLAUDE.md`): **Optimización Lineal miércoles 18
 - `test/scheduleLogic.test.js` + `npm test`: 16 pruebas, incluida la grilla real de AulaNet de julio 2026.
 - **Sin probar contra AulaNet real** (la inscripción 2027-1 aún no abre). Primer uso: vigilar el log y,
   si el modal se comporta raro al leer horarios, poner `PROBE_MODAL_SCHEDULE = false`.
+
+## 2026-12-18 — Apertura 2027-271
+- AulaNet cambió solo la apariencia: siguen los frames `leftFrame`/`topFrame`/`mainFrame` y `notas/registro_academico.php`.
+- `modules/navigation.js` reemplaza los módulos 2 y 3: espera la apertura en la misma sesión y verifica el período.
+- `modules/targets.js`: materias objetivo, reconocidas por nombre. Antes OL dependía del código `0VOL62-062`.
+- Supervisor sin límite de reinicios (antes se rendía a los 100, es decir, en cerca de una hora con el registro cerrado).
+- Nuevo `iniciar.sh` y `test/e2e.test.js`. Falta validar contra la pantalla real de inscripción 2027, que aún estaba cerrada.
+- Alarmas: `utility/alerta.js`, `utility/sirena.js`, `silenciar.sh` y `vigilar.js` (ver `CLAUDE.md`).
+- **2026-12-18, 8:05-8:06 a. m.: INSCRITAS** Optimización Lineal C1 (miércoles 18:00-21:00) y Desarrollo del Software Seguro C1 (lunes 18:00-20:00). Captura en `files/inscripcion_confirmada_2026-12-18.png`. DSS miércoles 16:00 no estaba ofertado (solo A2 viernes 16:00-18:00 y C1). El registro abrió a las 7:58.
+- Corregido ese día: esperar la recarga posterior al login, la tabla y el horario por AJAX antes de "Aceptar", cerrar la ventana de "No se han encontrado datos" y leer "04:00:pm".
+- El aviso "Abrió el registro" sale una sola vez por arranque, y la alarma de "sigue cerrado" no suena si el registro ya había abierto.

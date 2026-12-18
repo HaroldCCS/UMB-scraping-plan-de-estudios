@@ -23,6 +23,22 @@ function normalizeText(text) {
     .toUpperCase();
 }
 
+/** ¿El nombre (de una fila o celda de AulaNet) corresponde a la materia? El código no importa. */
+function matchesSubject(subject, name) {
+  return subject.namePattern.test(normalizeText(name));
+}
+
+/**
+ * Filas de AulaNet que corresponden a la materia, por nombre. El código conocido solo sirve
+ * para ordenar (primero el que coincide) o como respaldo si ningún nombre coincide.
+ * @param {{code:string,name:string}[]} rows
+ */
+function findSubjectRows(subject, rows) {
+  const byName = rows.filter((r) => matchesSubject(subject, r.name));
+  if (byName.length === 0) return rows.filter((r) => subject.code && r.code === subject.code);
+  return byName.sort((a, b) => (b.code === subject.code) - (a.code === subject.code));
+}
+
 /** Devuelve el día normalizado contenido en un texto ("Miércoles" → "MIERCOLES") o null. */
 function parseDay(text) {
   const t = normalizeText(text);
@@ -35,7 +51,7 @@ function parseDay(text) {
  */
 function parseStartHour(text) {
   const t = normalizeText(text).replace(/\./g, "");
-  const m = t.match(/(\d{1,2})(?::(\d{2}))?\s*(AM|PM|A M|P M)?/);
+  const m = t.match(/(\d{1,2})(?::(\d{2}))?[\s:]*(AM|PM|A M|P M)?/);
   if (!m) return null;
   let h = parseInt(m[1], 10);
   const ampm = (m[3] || "").replace(/\s/g, "");
@@ -181,6 +197,8 @@ function chooseGroup(subject, groups, slotsOf, ctx = {}) {
 module.exports = {
   DAYS,
   normalizeText,
+  matchesSubject,
+  findSubjectRows,
   parseDay,
   parseStartHour,
   isNight,

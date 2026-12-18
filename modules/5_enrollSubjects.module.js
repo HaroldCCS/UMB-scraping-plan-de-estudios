@@ -3,6 +3,9 @@ const path = require("path");
 const { exec } = require("child_process");
 const saveFile = require("../utility/saveFile");
 const L = require("./scheduleLogic");
+const { avisar, raro, normal } = require("../utility/alerta");
+const TARGET_SUBJECTS = require("./targets");
+const { enterMatricula, isAtLogin: isBackAtLogin } = require("./navigation");
 
 /**
  * Módulo 5 — Inscripción automática 2027-1 por DÍA y HORA (ver CLAUDE.md).
@@ -21,51 +24,19 @@ const L = require("./scheduleLogic");
  */
 
 // ── Configuración ────────────────────────────────────────────────────────────
-// tiers: preferencias en orden (0 = la mejor). Campos de un tier:
-//   night: true          → el grupo debe ser nocturno (empieza por C)
-//   day/hour             → el grupo debe tener clase ese día empezando a esa hora (24 h)
-//   explore: true        → si el horario del grupo aún es desconocido, vale la pena probarlo
-// acceptAnyToEnroll: true → para INSCRIBIR sirve cualquier grupo con cupo (luego se migra).
-const TARGET_SUBJECTS = [
-  {
-    key: "OL",
-    name: "OPTIMIZACION LINEAL",
-    code: "0VOL62-062",
-    namePattern: /OPTIMIZACION\s+LINEAL/,
-    acceptAnyToEnroll: true, // prioridad: asegurar la materia aunque sea en un A
-    tiers: [
-      { label: "C del miércoles 18:00", night: true, day: "MIERCOLES", hour: 18, explore: true },
-      { label: "otro C (nocturno)", night: true },
-    ],
-    slotHints: {}, // C1/C2 comparten salón A410 a las 18:00 → son días distintos; se descubre cuál es miércoles
-  },
-  {
-    key: "DSS",
-    name: "DESARROLLO DE SOFTWARE SEGURO",
-    code: null, // código por confirmar: se detecta por nombre en AulaNet
-    namePattern: /DESARROLLO\s+(DE\s+)?SOFT(WARE)?\.?\s*SEG/,
-    acceptAnyToEnroll: false, // solo miércoles 16:00 o un nocturno
-    tiers: [
-      { label: "miércoles 16:00", day: "MIERCOLES", hour: 16 },
-      { label: "nocturno (C)", night: true },
-    ],
-    // Pistas 2026-2 (tablero de parciales + fuente de Harold). Se reemplazan por lo que se verifique.
-    slotHints: {
-      A2: [{ day: "MIERCOLES", hour: 16 }, { day: "MIERCOLES", hour: 17 }],
-      C1: [{ day: "VIERNES", hour: 18 }, { day: "VIERNES", hour: 19 }],
-      C2: [{ day: "VIERNES", hour: 18 }, { day: "VIERNES", hour: 19 }],
-    },
-  },
-];
-
 // Leer el panel Aula/Día/Hora del modal seleccionando cada grupo (sin aceptar). Si da problemas
 // en el sitio real, poner en false: el bot seguirá aprendiendo de la grilla de horario.
 const PROBE_MODAL_SCHEDULE = true;
 const KNOWLEDGE_FILE = path.join(__dirname, "..", "files", "horarios_aprendidos.json");
 
-const RETRY_INTERVAL_MS = 45_000; // espera entre ciclos cuando faltan cupos
-const MODAL_TIMEOUT_MS = 15_000;  // espera máxima a que abra el modal de grupos
+const RETRY_INTERVAL_MS = Number(process.env.UMB_ESPERA_MS) || 45_000; // espera entre ciclos cuando faltan cupos
+const MODAL_TIMEOUT_MS = Number(process.env.UMB_TIMEOUT_MS) || 60_000;  // espera máxima a que abra el modal de grupos
 const STEP_PAUSE_MS = 2_000;      // pausa corta entre acciones (sitio viejo con frames)
+
+// Si abrió el registro y pasado este plazo falta alguna materia (por ejemplo, sin cupo): sirena, una vez.
+const ENROLL_DEADLINE_MS = Number(process.env.UMB_PLAZO_MS) || 10 * 60_000;
+let openedAt = null;
+let deadlineWarned = false;
 
 const PENDING_TABLE = "#asignaturas #Layer1";
 const SELECTED_TABLE = "#asignaturas_seleccionadas #Layer3";
@@ -85,6 +56,7 @@ function normalize(text) {
 
 /** Reproduce un sonido `times` veces (afplay en macOS; campana de terminal como respaldo). */
 async function playAlertSound(times) {
+  if (process.env.UMB_SIN_MONITOR) return;
   for (let i = 0; i < times; i++) {
     await new Promise((resolve) => {
       exec("afplay /System/Library/Sounds/Glass.aiff", (error) => {
@@ -188,7 +160,7 @@ async function clickPendingSubject(frame, code) {
  * Espera a que el modal de grupos esté visible (aparecen radios) y devuelve el frame
  * donde vive el modal (normalmente el mainFrame, pero se buscan todos por si acaso).
  */
-async function waitForGroupModal(page) {
+async function waitForGroupModal(page, subject) {
   const deadline = Date.now() + MODAL_TIMEOUT_MS;
   while (Date.now() < deadline) {
     for (const frame of page.frames()) {
@@ -197,7 +169,7 @@ async function waitForGroupModal(page) {
           const radios = Array.from(document.querySelectorAll('input[type="radio"]'));
           return radios.some((r) => {
             const rect = r.getBoundingClientRect();
-            return rect.width > 0 && rect.height > 0;
+            return rect.width > 0 && rect.height > 0 && getComputedStyle(r).visibility !== "hidden";
           });
         });
         if (hasVisibleRadios) return frame;
@@ -205,7 +177,26 @@ async function waitForGroupModal(page) {
         // frame navegando o destruido: ignorar
       }
     }
+    if (await modalWithoutGroups(page, subject)) return null;
     await sleep(500);
+  }
+  return null;
+}
+
+/**
+ * AulaNet abre la ventana pero sin grupos ("No se han encontrado datos relacionados con la
+ * materia X"). Solo cuenta si es la materia pedida y ya terminó de cargar.
+ */
+async function modalWithoutGroups(page, subject) {
+  for (const frame of page.frames()) {
+    const title = await frame.evaluate(() => {
+      const visible = (el) => el && getComputedStyle(el).visibility !== "hidden" && el.getBoundingClientRect().height > 0;
+      const modal = document.querySelector("#ampliainf");
+      if (!visible(modal) || visible(document.querySelector("#cargando"))) return null;
+      if (!/No se han encontrado datos/i.test(modal.innerText || "")) return null;
+      return (document.querySelector("#titmatgrupo") || {}).innerText || "";
+    }).catch(() => null);
+    if (title && L.matchesSubject(subject, title)) return frame;
   }
   return null;
 }
@@ -218,7 +209,7 @@ async function readModalGroups(modalFrame) {
   return modalFrame.evaluate(() => {
     const radios = Array.from(document.querySelectorAll('input[type="radio"]')).filter((r) => {
       const rect = r.getBoundingClientRect();
-      return rect.width > 0 && rect.height > 0;
+      return rect.width > 0 && rect.height > 0 && getComputedStyle(r).visibility !== "hidden";
     });
     return radios
       .map((radio, index) => {
@@ -255,7 +246,7 @@ async function readModalGroups(modalFrame) {
  * Marcar el radio a secas NO habilita el botón. Devuelve si el botón quedó habilitado.
  */
 async function selectModalGroup(modalFrame, group) {
-  return modalFrame.evaluate((opt) => {
+  const first = await modalFrame.evaluate((opt) => {
     const radio = document.getElementById(`gruposopc_${opt}`);
     const row = document.getElementById(`tdgruposopc_${opt}`);
     if (radio) radio.checked = true;
@@ -269,6 +260,13 @@ async function selectModalGroup(modalFrame, group) {
     const accept = document.getElementById("aceptagrupo");
     return { selected: !!(radio || row), acceptEnabled: accept ? !accept.disabled : false };
   }, group.opt);
+  // AulaNet deshabilita "Aceptar" y pide el horario por AJAX (#Layer6); lo habilita al terminar.
+  const ready = await modalFrame.waitForFunction(() => {
+    const accept = document.getElementById("aceptagrupo");
+    const panel = document.getElementById("Layer6");
+    return accept && !accept.disabled && !(panel && /Cargando Datos/i.test(panel.innerText || ""));
+  }, { timeout: Math.min(MODAL_TIMEOUT_MS, 20_000), polling: 100 }).then(() => true, () => false);
+  return { ...first, acceptEnabled: ready };
 }
 
 /**
@@ -413,8 +411,13 @@ async function probeModalSchedules(modalFrame, groups) {
         if (!day || !timeCell) continue;
         // "6:00 PM - 8:00 PM" → bloques de 1 h desde la hora de inicio hasta la de fin.
         const [startTxt, endTxt] = timeCell.split(/\s*-\s*|\s+a\s+/i);
-        const start = L.parseStartHour(startTxt);
-        const end = endTxt ? L.parseStartHour(endTxt) : null;
+        // El panel escribe "6:00" sin AM/PM: en los grupos C es de noche; en los demás, 1 a 5 es de la tarde.
+        const marked = /[ap]\.?\s*m/i.test(timeCell);
+        const to24 = (h) => (marked || h === null || h >= 12 ? h
+          : /^C/i.test(g.group) ? (h >= 4 ? h + 12 : h) : (h <= 5 ? h + 12 : h));
+        const start = to24(L.parseStartHour(startTxt));
+        const end = endTxt ? to24(L.parseStartHour(endTxt)) : null;
+        if (process.env.UMB_VERBOSO !== "0") console.log(`    [panel] ${g.group}: ${cells.join(" | ")}`);
         if (start === null) continue;
         const last = end !== null && end > start ? end - 1 : start + 1;
         for (let h = start; h <= last; h++) slots.push({ day, hour: h });
@@ -427,21 +430,26 @@ async function probeModalSchedules(modalFrame, groups) {
   return found;
 }
 
-/** Busca el código de una materia por nombre en una tabla (pendientes o inscritas). */
-async function findCodeByName(frame, tableSelector, pattern) {
-  return frame.evaluate(
-    ({ tableSelector, source, flags }) => {
-      const re = new RegExp(source, flags);
-      const norm = (t) => (t || "").normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/\s+/g, " ").trim().toUpperCase();
-      for (const row of Array.from(document.querySelectorAll(`${tableSelector} tr`))) {
-        const cells = Array.from(row.querySelectorAll("td")).map((td) => (td.innerText || "").replace(/\s+/g, " ").trim());
-        if (!cells.some((c) => re.test(norm(c)))) continue;
-        const code = cells.find((c) => /^[0-9A-Z]{4,}-\d{3}$/i.test(c) || /^[A-Z0-9]{6,}$/.test(c) && /\d/.test(c));
-        if (code) return code;
-      }
-      return null;
+/** Materias de la tabla de pendientes: [{ code, name }] (nombre = celda más larga que no es el código). */
+async function listPendingSubjects(frame) {
+  await frame.waitForSelector(PENDING_TABLE, { timeout: MODAL_TIMEOUT_MS });
+  // La tabla llega después por AJAX ("Cargando Datos por favor espere..."): esperar a que tenga materias.
+  await frame.waitForFunction(
+    (sel) => {
+      const box = document.querySelector(sel);
+      return box && !/Cargando Datos/i.test(box.innerText) && box.querySelector('input[type="checkbox"]');
     },
-    { tableSelector, source: pattern.source, flags: pattern.flags }
+    { timeout: MODAL_TIMEOUT_MS }, PENDING_TABLE
+  ).catch(() => {});
+  return frame.$$eval(`${PENDING_TABLE} tr`, (rows) =>
+    rows
+      .map((row) => {
+        const cells = Array.from(row.querySelectorAll("td")).map((td) => (td.innerText || "").replace(/\s+/g, " ").trim());
+        const code = cells.find((c) => /^[0-9A-Z]{4,}-\d{2,4}$/i.test(c) || (/^[0-9A-Z]{6,}$/i.test(c) && /\d/.test(c)));
+        const name = cells.filter((c) => c !== code && /[A-Za-z]{3}/.test(c)).sort((a, b) => b.length - a.length)[0];
+        return code && name ? { code, name } : null;
+      })
+      .filter(Boolean)
   );
 }
 
@@ -451,17 +459,32 @@ async function findCodeByName(frame, tableSelector, pattern) {
  * @returns {{ changed:boolean, group:string|null, rank:number|null, reason:string }}
  */
 async function resolveGroupModalRanked(page, subject, knowledge, ctx) {
-  const modalFrame = await waitForGroupModal(page);
+  const modalFrame = await waitForGroupModal(page, subject);
+  const emptyFrame = modalFrame ? null : await modalWithoutGroups(page, subject);
+  if (emptyFrame) {
+    normal("modal-no-abre");
+    // Hay que cerrarla: si queda abierta, la siguiente materia lee esta misma ventana.
+    try { await clickModalButton(emptyFrame, "Cancelar"); } catch { /* sin botón: seguir */ }
+    await sleep(STEP_PAUSE_MS);
+    return { changed: false, group: null, rank: null, reason: "AulaNet todavía no ofrece grupos (0 ofertados)" };
+  }
   if (!modalFrame) {
     await dumpDebugHtml(getMainFrame(page), `debug_sin_modal_${Date.now()}.html`);
+    await raro("modal-no-abre", 3, { titulo: "No se abre la ventana de grupos", detalle: subject.name, page, sirena: !ctx.currentGroup });
     return { changed: false, group: null, rank: null, reason: "No se abrió el modal de grupos" };
   }
+  normal("modal-no-abre");
 
   await sleep(1_000); // dar tiempo a que el modal termine de pintar los cupos
-  const groups = await readModalGroups(modalFrame);
+  let groups = await readModalGroups(modalFrame);
+  for (const until = Date.now() + Math.min(MODAL_TIMEOUT_MS, 10_000); groups.length === 0 && Date.now() < until;) {
+    await sleep(500); // la lista llega por AJAX
+    groups = await readModalGroups(modalFrame);
+  }
   if (groups.length === 0) {
     await dumpDebugHtml(modalFrame, `debug_modal_sin_grupos_${Date.now()}.html`);
-  }
+    await raro("grupos-ilegibles", 3, { titulo: "La ventana de grupos cambió: no puedo leer grupos ni cupos", detalle: subject.name, page, sirena: !ctx.currentGroup });
+  } else normal("grupos-ilegibles");
 
   if (PROBE_MODAL_SCHEDULE && groups.length > 0) {
     const probed = await probeModalSchedules(modalFrame, groups);
@@ -503,43 +526,18 @@ async function resolveGroupModalRanked(page, subject, knowledge, ctx) {
 
 // ── Navegación (recarga entre ciclos) ────────────────────────────────────────
 
-/** Vuelve a entrar hasta la pantalla de matrícula (sin re-registrar listeners de dialog). */
-async function renavigateToMatricula(page) {
-  await page.reload({ waitUntil: "networkidle2" }).catch(() => {});
+/** Recarga y vuelve a la tabla de inscripción (si el módulo cerró, espera a que abra). */
+async function renavigateToMatricula(page, onWaiting) {
+  await page.reload({ waitUntil: "domcontentloaded" }).catch(() => {});
   await sleep(STEP_PAUSE_MS);
-
-  const leftFrame = page.frames().find((f) => f.name() === "leftFrame");
-  if (leftFrame) {
-    await leftFrame.waitForSelector('a[href^="notas/registro_academico.php"]', { timeout: MODAL_TIMEOUT_MS });
-    await leftFrame.click('a[href^="notas/registro_academico.php"]');
-    await sleep(STEP_PAUSE_MS);
-  }
-
-  const mainFrame = getMainFrame(page);
-  await mainFrame.waitForSelector('a[href^="../matricula_umb/direcciona.php"]', { timeout: MODAL_TIMEOUT_MS });
-  await mainFrame.click('a[href^="../matricula_umb/direcciona.php"]');
-  await sleep(STEP_PAUSE_MS + 1_000);
+  await enterMatricula(page, { onWaiting });
 }
 
 // ── Fases ────────────────────────────────────────────────────────────────────
 
-/** Fila inscrita de una materia (por código o, si aún no hay código, por nombre). */
+/** Fila inscrita de una materia (por nombre; el código es respaldo). */
 function findEnrolledRow(enrolled, subject) {
-  return enrolled.find((e) =>
-    (subject.code && e.code === subject.code) || subject.namePattern.test(L.normalizeText(e.name))
-  ) || null;
-}
-
-/** Completa `subject.code` buscándolo por nombre (pendientes o inscritas) si no está configurado. */
-async function ensureSubjectCode(frame, subject, enrolledRow) {
-  if (subject.code) return subject.code;
-  if (enrolledRow && enrolledRow.code) {
-    subject.code = enrolledRow.code;
-  } else {
-    subject.code = await findCodeByName(frame, PENDING_TABLE, subject.namePattern);
-  }
-  if (subject.code) console.log(`  🔎 Código detectado para ${subject.name}: ${subject.code}`);
-  return subject.code;
+  return L.findSubjectRows(subject, enrolled)[0] || null;
 }
 
 /** Aprende de la grilla semanal el horario real del grupo en que quedó cada materia inscrita. */
@@ -579,30 +577,50 @@ async function processSubject(page, subject, knowledge) {
   const frame = getMainFrame(page);
   const enrolled = await getEnrolledSubjects(frame);
   const row = findEnrolledRow(enrolled, subject);
-  const code = await ensureSubjectCode(frame, subject, row);
   const busySlots = busySlotsExcept(subject, enrolled, knowledge);
 
   if (!row) {
-    console.log(`\n→ Intentando inscribir ${subject.name} (${code || "código ?"})...`);
-    if (!code) {
-      console.log("  No la encuentro en la tabla de pendientes (¿no ofertada todavía?). Se reintenta luego.");
+    const pending = await listPendingSubjects(frame);
+    const candidates = L.findSubjectRows(subject, pending);
+    if (candidates.length === 0) {
+      const list = pending.map((p) => `${p.name} (${p.code})`).join(" · ") || "ninguna";
+      console.log(`\n→ ${subject.name}: no aparece en las materias pendientes. Se reintenta luego.`);
+      console.log(`  Pendientes que muestra AulaNet: ${list}`);
+      await raro(`no-aparece-${subject.key}`, 3, {
+        titulo: pending.length ? `${subject.name} no aparece en AulaNet` : "No puedo leer la tabla de materias pendientes",
+        detalle: `Pendientes que veo: ${list}`, page,
+      });
       return false;
     }
-    const info = await findPendingSubject(frame, code);
-    if (!info.found) {
-      console.log("  No aparece en la tabla de pendientes (¿no ofertada todavía?). Se reintenta luego.");
-      return false;
+    normal(`no-aparece-${subject.key}`);
+    for (const { code, name } of candidates) {
+      console.log(`\n→ Intentando inscribir ${name} (${code})...`);
+      const info = await findPendingSubject(frame, code);
+      if (!info.found || info.yellow) {
+        console.log(info.found ? "  Ya está marcada. Se omite." : "  La fila desapareció. Se reintenta luego.");
+        await raro(`marcada-${subject.key}`, 3, { titulo: `${subject.name} está marcada pero no figura como inscrita`, detalle: code, page });
+        continue;
+      }
+      await clickPendingSubject(frame, code);
+      const result = await resolveGroupModalRanked(page, subject, knowledge, { busySlots });
+      if (!result.changed) {
+        console.log(`  ✖ No inscrita: ${result.reason}`);
+        continue;
+      }
+      // No basta con aceptar: se confirma que quedó en la tabla de inscritas.
+      const saved = findEnrolledRow(await getEnrolledSubjects(getMainFrame(page)), subject);
+      console.log(saved
+        ? `  ✅ Inscrita en ${saved.group} [${L.tierLabel(subject, result.rank)}]`
+        : `  ⚠ Acepté ${result.group}, pero todavía no aparece como inscrita. Se verifica en el próximo ciclo.`);
+      if (saved) {
+        normal(`no-guarda-${subject.key}`);
+        await avisar({ codigo: `inscrita-${subject.key}`, titulo: `${subject.name} quedó inscrita en ${saved.group}`, page });
+      } else {
+        await raro(`no-guarda-${subject.key}`, 2, { titulo: `AulaNet no guarda la inscripción de ${subject.name}`, detalle: `Acepté ${result.group} y no quedó inscrita`, page });
+      }
+      return !!saved;
     }
-    if (info.yellow) {
-      console.log("  La fila está en amarillo (ya seleccionada). Se omite.");
-      return false;
-    }
-    await clickPendingSubject(frame, code);
-    const result = await resolveGroupModalRanked(page, subject, knowledge, { busySlots });
-    console.log(result.changed
-      ? `  ✅ Inscrita en ${result.group} [${L.tierLabel(subject, result.rank)}]`
-      : `  ✖ No inscrita: ${result.reason}`);
-    return result.changed;
+    return false;
   }
 
   const currentSlots = slotsOf(knowledge, subject, row.group);
@@ -613,6 +631,7 @@ async function processSubject(page, subject, knowledge) {
   }
 
   console.log(`\n→ ${subject.name} en ${row.group} [${L.tierLabel(subject, currentRank)}]. Buscando un grupo mejor...`);
+  await listPendingSubjects(frame); // el lápiz no responde hasta que carga la tabla de arriba
   await clickEditEnrolledSubject(frame, row.code);
   const result = await resolveGroupModalRanked(page, subject, knowledge, {
     currentGroup: row.group,
@@ -634,7 +653,7 @@ function buildSummary(enrolled, knowledge) {
     const learned = !!(row && knowledge[subject.key] && knowledge[subject.key][row.group]);
     return {
       key: subject.key,
-      code: subject.code || (row && row.code) || "?",
+      code: (row && row.code) || subject.code || "?",
       name: subject.name,
       group: row ? row.group : null,
       enrolled: !!row,
@@ -714,21 +733,6 @@ async function clickEditEnrolledSubject(frame, code) {
 
 // ── Detección de sesión perdida (para que el supervisor reinicie desde 0) ─────
 
-/** True si la página volvió al formulario de login (sesión caída/cerrada). */
-async function isBackAtLogin(page) {
-  for (const frame of page.frames()) {
-    try {
-      const atLogin = await frame.evaluate(
-        () => !!document.querySelector('#codigo, #clave, input[name="clave"], input[name="Submit"]')
-      );
-      if (atLogin) return true;
-    } catch {
-      /* frame navegando: ignorar */
-    }
-  }
-  return false;
-}
-
 /** Error fatal: obliga al supervisor a cerrar Chrome y reiniciar desde 0. */
 class FatalRestart extends Error {
   constructor(message) {
@@ -753,6 +757,7 @@ async function enrollSubjectsModule(page, options = {}) {
   const onStatus = typeof options.onStatus === "function" ? options.onStatus : () => {};
   console.log("\n══════ Inscripción 2027-1 por día/hora (OL miércoles 18:00 · DSS miércoles 16:00) ══════");
 
+  openedAt = openedAt || Date.now(); // se conserva entre reinicios
   const MAX_CONSECUTIVE_FAILURES = 3;
   const knowledge = loadKnowledge();
   let cycle = 1;
@@ -791,7 +796,13 @@ async function enrollSubjectsModule(page, options = {}) {
         }
       }
       const { enrolled } = await learnFromGrid(page, knowledge);
+      const before = lastSubjects;
       lastSubjects = buildSummary(enrolled, knowledge);
+      for (const [i, s] of lastSubjects.entries()) {
+        if (before[i].enrolled && !s.enrolled) {
+          await avisar({ codigo: `perdida-${s.key}`, titulo: `${s.name} dejó de figurar como inscrita`, sirena: true, page });
+        }
+      }
       consecutiveFailures = 0; // ciclo sano
     } catch (error) {
       cycleError = error;
@@ -830,8 +841,19 @@ async function enrollSubjectsModule(page, options = {}) {
     }
     emit({ allEnrolled, allNight: allOptimal, lastError: cycleError ? cycleError.message : null });
 
+    if (!allEnrolled && !deadlineWarned && Date.now() - openedAt > ENROLL_DEADLINE_MS) {
+      deadlineWarned = true;
+      const missing = lastSubjects.filter((s) => !s.enrolled).map((s) => s.name).join(" y ");
+      await avisar({
+        codigo: "sin-inscribir", sirena: true, page,
+        titulo: `El registro ya abrió y todavía no quedas inscrito en ${missing}`,
+        detalle: cycleError ? `Error: ${cycleError.message}` : "Puede ser falta de cupo: revisa el log. El bot sigue intentando.",
+      });
+    }
+
     if (allEnrolled && allOptimal && !cycleError) {
       console.log("\n✅ Plan A logrado: Optimización Lineal miércoles 18:00 + DSS miércoles 16:00.");
+      await avisar({ codigo: "plan-a", titulo: "Plan A logrado: las dos materias quedaron el miércoles", page });
       await playAlertSound(5);
       emit({ state: "done", done: true, allEnrolled: true, allNight: true });
       break;
@@ -840,7 +862,7 @@ async function enrollSubjectsModule(page, options = {}) {
     console.log(`Reintentando en ${RETRY_INTERVAL_MS / 1000}s (los cupos pueden liberarse)... (Ctrl+C para detener)`);
     await sleep(RETRY_INTERVAL_MS);
     try {
-      await renavigateToMatricula(page);
+      await renavigateToMatricula(page, options.onWaiting);
     } catch (error) {
       console.error("  Error re-navegando, se reintenta en el próximo ciclo:", error.message);
       if (await isBackAtLogin(page).catch(() => false)) {

@@ -19,31 +19,31 @@ function test(name, fn) {
   }
 }
 
-const OL = {
-  key: "OL",
-  name: "OPTIMIZACION LINEAL",
-  namePattern: /OPTIMIZACION\s+LINEAL/,
-  acceptAnyToEnroll: true,
-  tiers: [
-    { label: "C del miércoles 18:00", night: true, day: "MIERCOLES", hour: 18, explore: true },
-    { label: "otro C (nocturno)", night: true },
-  ],
-};
-const DSS = {
-  key: "DSS",
-  name: "DESARROLLO DE SOFTWARE SEGURO",
-  namePattern: /DESARROLLO\s+(DE\s+)?SOFT(WARE)?\.?\s*SEG/,
-  acceptAnyToEnroll: false,
-  tiers: [
-    { label: "miércoles 16:00", day: "MIERCOLES", hour: 16 },
-    { label: "nocturno (C)", night: true },
-  ],
-};
+// Se prueba la configuración real, no una copia.
+const [OL, DSS] = require("../modules/targets");
 const WED18 = [{ day: "MIERCOLES", hour: 18 }, { day: "MIERCOLES", hour: 19 }];
 const FRI18 = [{ day: "VIERNES", hour: 18 }, { day: "VIERNES", hour: 19 }];
 const WED16 = [{ day: "MIERCOLES", hour: 16 }, { day: "MIERCOLES", hour: 17 }];
 const WED12 = [{ day: "MIERCOLES", hour: 12 }, { day: "MIERCOLES", hour: 13 }];
 const g = (group, cupo, opt = 1) => ({ group, cupo, opt });
+
+console.log("\nDetección por nombre");
+test("Optimización Lineal: variantes del nombre", () => {
+  for (const n of ["OPTIMIZACION LINEAL", "Optimización Lineal", "OPTIMIZACION  LINEAL (062)", "OPT. LINEAL", "PROGRAMACION LINEAL", "OPTIMIZACION LINEALA410"])
+    assert.ok(L.matchesSubject(OL, n), n);
+  for (const n of ["ALGEBRA LINEAL", "PROGRAMACION I", "OPTIMIZACION DE PROCESOS", "DESARROLLO DE SOFTWARE SEGURO"])
+    assert.ok(!L.matchesSubject(OL, n), n);
+});
+test("Software Seguro: variantes del nombre", () => {
+  for (const n of ["DESARROLLO DE SOFTWARE SEGURO", "DESARROLLO SOFT SEG.", "Desarrollo Seguro de Software", "SOFTWARE SEGURO", "DES. SOFTWARE SEGURO", "DESARROLLO DE SOFTWARE SEGUROA403"])
+    assert.ok(L.matchesSubject(DSS, n), n);
+  for (const n of ["SOFTWARE SEGURIDAD", "SEGURIDAD INFORMATICA", "INGENIERIA DE SOFTWARE II", "DESARROLLO DE SOFTWARE", "ARQUITECTURA DE SOFTWARE", "OPTIMIZACION LINEAL"])
+    assert.ok(!L.matchesSubject(DSS, n), n);
+});
+test("findSubjectRows: código nuevo sirve, y el nombre manda sobre el código", () => {
+  const rows = [{ code: "0VOL62-062", name: "ALGEBRA LINEAL" }, { code: "9NEW01-271", name: "OPTIMIZACION LINEAL" }];
+  assert.deepStrictEqual(L.findSubjectRows(OL, rows).map((r) => r.code), ["9NEW01-271"]);
+});
 
 console.log("\nParsers");
 test("parseStartHour: formatos de AulaNet", () => {
